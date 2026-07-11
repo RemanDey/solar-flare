@@ -1,0 +1,9 @@
+.venv/
+data_zip/
+MAGFiLO_1.0_Kaggle_2026/
+data/
+__pycache__/
+*.pth
+*.pt
+.DS_Store
+.claude/
