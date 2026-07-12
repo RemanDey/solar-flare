@@ -56,6 +56,32 @@ H-alpha JPEG (2048x2048, grayscale)
   only its original mask pixels, so the closing never adds false-positive
   area. Components under `min_area` pixels are discarded as noise.
 
+## Results
+
+Trained 20 epochs (U-Net, ResNet-34 encoder, 512² filament-biased crops,
+Dice + 0.5·BCE). Post-processing parameters selected by grid sweep on 25
+held-out observations; final numbers below are on the full held-out
+validation split (113 annotated samples, 70 observations never seen in
+training), at full-frame resolution:
+
+| Metric | Value |
+|--------|-------|
+| Mean Dice | **0.662** |
+| Median Dice | 0.686 |
+| 25th-percentile Dice | 0.595 |
+| GT filaments split across >1 prediction (fragmentation) | 66 / ~800 |
+| Predictions merging >1 GT filament | 11 |
+| Post-processing | thr 0.6, min area 60 px, closing kernel 7 |
+
+The test submission (`submission.csv`) contains 2,195 predicted filaments
+across 179 of 180 test frames (the one empty frame, `20200310113230Ch`,
+is a quiet-sun observation from the 2020 solar minimum where the model
+predicts no filament anywhere with probability > 0.05 — a true negative).
+
+Qualitative overlays of predicted instances are in `figures/`:
+
+![example prediction](figures/20140420195854Bh_pred.png)
+
 ## Repository layout
 
 | File | Purpose |

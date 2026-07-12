@@ -1,0 +1,13 @@
+{
+  "name": "unet_r34",
+  "arch": "unet",
+  "encoder": "resnet34",
+  "epochs": 20,
+  "steps_per_epoch": 350,
+  "crop": 512,
+  "batch_size": 6,
+  "lr": 0.0003,
+  "val_frac": 0.1,
+  "workers": 4,
+  "resume": null
+}
