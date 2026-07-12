@@ -8,3 +8,5 @@ torchmetrics
 pandas
 scipy
 Pillow
+pyyaml
+pydensecrf

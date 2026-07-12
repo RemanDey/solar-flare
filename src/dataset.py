@@ -8,6 +8,18 @@ sample.
 
 Filaments cover ~0.1% of a 2048x2048 frame, so training uses random crops at
 native resolution, biased towards crop centers that contain filaments.
+
+Augmentation is implemented as a small registry of named transforms composed by
+:func:`build_augment` from a config list. ``FilamentCropDataset`` receives the
+resulting callable as ``augment_fn`` rather than hardcoding the pipeline.
+
+How to run
+----------
+Not executed directly. Used by ``train.py`` (training/val crops) and
+``evaluate.py`` (ground-truth masks). Configure the augmentation pipeline via
+``Config.augment`` (list of ``{"name": ..., **params}`` entries); registered
+names: ``flip_rot``, ``gamma``, ``contrast``, ``blur``, ``elastic``,
+``coarse_dropout``.
 """
 
 import json
@@ -25,6 +37,108 @@ IMG_SIZE = 2048
 # Grayscale normalization applied everywhere (training and inference).
 NORM_MEAN = 0.396
 NORM_STD = 0.174
+
+
+# --- Augmentation registry -------------------------------------------------
+# Each transform: fn(img_u8, mask_u8, rng, **params) -> (img_u8, mask_u8)
+AUGS = {}
+
+
+def _register_aug(name):
+    def deco(fn):
+        AUGS[name] = fn
+        return fn
+    return deco
+
+
+@_register_aug("flip_rot")
+def _aug_flip_rot(img, mask, rng, **_):
+    k = rng.randint(4)
+    if k:
+        img, mask = np.rot90(img, k).copy(), np.rot90(mask, k).copy()
+    if rng.rand() < 0.5:
+        img, mask = np.fliplr(img).copy(), np.fliplr(mask).copy()
+    return img, mask
+
+
+@_register_aug("gamma")
+def _aug_gamma(img, mask, rng, prob=0.7, range=(0.8, 1.25), **_):
+    if rng.rand() < prob:
+        g = rng.uniform(*range)
+        lut = ((np.arange(256) / 255.0) ** g * 255).astype(np.uint8)
+        img = lut[img]
+    return img, mask
+
+
+@_register_aug("contrast")
+def _aug_contrast(img, mask, rng, prob=0.7, alpha=(0.85, 1.15), beta=(-15, 15), **_):
+    if rng.rand() < prob:
+        a = rng.uniform(*alpha)
+        b = rng.uniform(*beta)
+        img = cv2.convertScaleAbs(img, alpha=a, beta=b)
+    return img, mask
+
+
+@_register_aug("blur")
+def _aug_blur(img, mask, rng, prob=0.3, ksize=3, sigma=(0.3, 1.0), **_):
+    if rng.rand() < prob:
+        k = ksize if ksize % 2 == 1 else ksize + 1
+        img = cv2.GaussianBlur(img, (k, k), rng.uniform(*sigma))
+    return img, mask
+
+
+@_register_aug("elastic")
+def _aug_elastic(img, mask, rng, prob=0.3, alpha=60, sigma=8, **_):
+    if rng.rand() < prob:
+        h, w = img.shape
+        dx = rng.uniform(-1, 1, (h, w)).astype(np.float32) * alpha
+        dy = rng.uniform(-1, 1, (h, w)).astype(np.float32) * alpha
+        cv2.GaussianBlur(dx, (0, 0), sigma, dst=dx)
+        cv2.GaussianBlur(dy, (0, 0), sigma, dst=dy)
+        x, y = np.meshgrid(np.arange(w), np.arange(h))
+        map_x = (x + dx).astype(np.float32)
+        map_y = (y + dy).astype(np.float32)
+        img = cv2.remap(img, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        mask = cv2.remap(mask, map_x, map_y, cv2.INTER_NEAREST, borderMode=cv2.BORDER_REFLECT)
+    return img, mask
+
+
+@_register_aug("coarse_dropout")
+def _aug_coarse_dropout(img, mask, rng, prob=0.2, hole_size=32, fill=0, **_):
+    if rng.rand() < prob:
+        h, w = img.shape
+        n = max(1, (h * w) // (hole_size * hole_size) // 8)
+        for _ in range(n):
+            y0 = rng.randint(0, max(1, h - hole_size))
+            x0 = rng.randint(0, max(1, w - hole_size))
+            img[y0:y0 + hole_size, x0:x0 + hole_size] = fill
+    return img, mask
+
+
+def build_augment(config_list, seed=None):
+    """Compose a list of ``{"name": ..., **params}`` entries into one callable.
+
+    Returns ``None`` when the list is empty so callers can skip augmentation.
+    """
+    if not config_list:
+        return None
+    rng = np.random.RandomState(seed) if seed else np.random
+    steps = []
+    for entry in config_list:
+        entry = dict(entry)
+        name = entry.pop("name")
+        try:
+            fn = AUGS[name]
+        except KeyError:
+            raise ValueError(f"unknown augmentation '{name}'. choose from {sorted(AUGS)}") from None
+        steps.append((fn, entry))
+
+    def pipeline(img, mask):
+        for fn, params in steps:
+            img, mask = fn(img, mask, rng=rng, **params)
+        return img, mask
+
+    return pipeline
 
 
 def load_coco(json_path):
@@ -96,13 +210,13 @@ class FilamentCropDataset(Dataset):
     """
 
     def __init__(self, samples, image_dir, crop=512, length=2000, pos_bias=0.85,
-                 augment=True, seed=None):
+                 augment_fn=None, seed=None):
         self.samples = samples
         self.image_dir = Path(image_dir)
         self.crop = crop
         self.length = length
         self.pos_bias = pos_bias
-        self.augment = augment
+        self.augment_fn = augment_fn
         self.seed = seed
         self._cache = {}  # small per-worker cache: sample idx -> (img, mask)
 
@@ -140,34 +254,12 @@ class FilamentCropDataset(Dataset):
         img_c = img[y0:y0 + c, x0:x0 + c].copy()
         mask_c = mask[y0:y0 + c, x0:x0 + c].copy()
 
-        if self.augment:
-            img_c, mask_c = self._augment(img_c, mask_c, rng)
+        if self.augment_fn is not None:
+            img_c, mask_c = self.augment_fn(img_c, mask_c)
 
         x = torch.from_numpy(normalize(img_c))[None]  # (1, H, W)
         y = torch.from_numpy(mask_c.astype(np.float32))[None]
         return x, y
-
-    @staticmethod
-    def _augment(img, mask, rng):
-        # Dihedral flips/rotations (filaments have no canonical orientation
-        # for the binary task).
-        k = rng.randint(4)
-        if k:
-            img, mask = np.rot90(img, k).copy(), np.rot90(mask, k).copy()
-        if rng.rand() < 0.5:
-            img, mask = np.fliplr(img).copy(), np.fliplr(mask).copy()
-        # Photometric jitter: ground-based seeing varies a lot between sites.
-        if rng.rand() < 0.7:
-            gamma = rng.uniform(0.8, 1.25)
-            lut = ((np.arange(256) / 255.0) ** gamma * 255).astype(np.uint8)
-            img = lut[img]
-        if rng.rand() < 0.7:
-            alpha = rng.uniform(0.85, 1.15)
-            beta = rng.uniform(-15, 15)
-            img = cv2.convertScaleAbs(img, alpha=alpha, beta=beta)
-        if rng.rand() < 0.3:
-            img = cv2.GaussianBlur(img, (3, 3), rng.uniform(0.3, 1.0))
-        return img, mask
 
 
 class FilamentValDataset(Dataset):

@@ -1,6 +1,6 @@
 """Full-frame validation: mean Dice + instance-matching statistics.
 
-Runs sliding-window inference on the held-out validation observations and
+Runs (config-driven) inference on the held-out validation observations and
 reports, per annotated sample:
   * frame-level Dice between the union of predicted instances and the union
     of ground-truth filaments,
@@ -8,7 +8,8 @@ reports, per annotated sample:
     ground-truth instances (fragmentation / over-merge diagnostics).
 
 Usage:
-    python -m src.evaluate --ckpt runs/unet_r34/best.pt [--thr 0.5]
+    python -m src.evaluate --ckpt runs/unet_r34/best.pt
+    python -m src.evaluate --ckpt runs/unet_r34/best.pt --config cfg.yaml --thr 0.55
 """
 
 import argparse
@@ -16,10 +17,10 @@ import json
 
 import numpy as np
 
+from .config import Config, TRAIN_JSON, TRAIN_IMAGES
 from .dataset import anns_to_mask, load_coco, read_gray, split_by_file
-from .infer import extract_instances, load_model, predict_full
+from .infer import PostProcessor, build_predictor, load_model
 from .model import get_device
-from .train import TRAIN_IMAGES, TRAIN_JSON
 
 
 def frame_dice(pred, gt, eps=1e-6):
@@ -31,8 +32,8 @@ def match_stats(pred_instances, gt_masks, iou_thr=0.1):
     """Count correspondences between predicted and GT instances.
 
     A prediction 'touches' a GT filament when their IoU exceeds iou_thr.
-    Returns dicts of counts: predictions touching k GT (many-to-one merge
-    when k>1) and GT touched by k predictions (fragmentation when k>1).
+    Returns counts: predictions touching k GT (many-to-one merge when k>1)
+    and GT touched by k predictions (fragmentation when k>1).
     """
     pred_touch = [0] * len(pred_instances)
     gt_touch = [0] * len(gt_masks)
@@ -52,33 +53,47 @@ def match_stats(pred_instances, gt_masks, iou_thr=0.1):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ckpt", default="runs/unet_r34/best.pt")
-    ap.add_argument("--thr", type=float, default=0.5)
-    ap.add_argument("--min-area", type=int, default=60)
-    ap.add_argument("--close-kernel", type=int, default=7)
-    ap.add_argument("--val-frac", type=float, default=0.1)
+    ap.add_argument("--config", default=None)
+    ap.add_argument("--thr", type=float, default=None)
+    ap.add_argument("--min-area", type=int, default=None)
+    ap.add_argument("--close-kernel", type=int, default=None)
+    ap.add_argument("--val-frac", type=float, default=None)
     ap.add_argument("--limit", type=int, default=0, help="cap #val samples (0 = all)")
     args = ap.parse_args()
 
     device = get_device()
-    model = load_model(args.ckpt, device)
+    model, cfg = load_model(args.ckpt, device, args.config)
+    if args.thr is not None:
+        cfg.postprocess.threshold = args.thr
+    if args.min_area is not None:
+        cfg.postprocess.min_area = args.min_area
+    if args.close_kernel is not None:
+        cfg.postprocess.close_kernel = args.close_kernel
+    if args.val_frac is not None:
+        cfg.val_frac = args.val_frac
+
+    predictor = build_predictor(model, cfg, device)
+    post = PostProcessor(cfg.postprocess)
+
     samples, file_names = load_coco(TRAIN_JSON)
-    _, val_samples, _ = split_by_file(samples, file_names, args.val_frac)
+    _, val_samples, _ = split_by_file(samples, file_names, cfg.val_frac)
     if args.limit:
         val_samples = val_samples[: args.limit]
-    print(f"evaluating {len(val_samples)} annotated val samples")
+    print(f"evaluating {len(val_samples)} annotated val samples "
+          f"(thr={cfg.postprocess.threshold}, min_area={cfg.postprocess.min_area})")
 
     dices, frag, merged, missed, spurious = [], 0, 0, 0, 0
     prob_cache = {}
     for k, s in enumerate(val_samples, 1):
         if s["file_name"] not in prob_cache:
             img = read_gray(TRAIN_IMAGES / s["file_name"])
-            prob_cache[s["file_name"]] = predict_full(model, img, device)
+            prob_cache[s["file_name"]] = predictor(img)
             if len(prob_cache) > 4:
                 prob_cache.pop(next(iter(prob_cache)))
         prob = prob_cache[s["file_name"]]
-        instances = extract_instances(prob, args.thr, args.min_area, args.close_kernel)
+        instances = post(prob, read_gray(TRAIN_IMAGES / s["file_name"]))
         gt_masks = [anns_to_mask([a]) for a in s["anns"]]
-        pred_union = np.zeros_like(prob, dtype=bool)
+        pred_union = np.zeros(prob.shape, dtype=bool)
         for m in instances:
             pred_union |= m.astype(bool)
         gt_union = np.zeros_like(pred_union)
@@ -103,8 +118,8 @@ def main():
         "merged_preds": merged,
         "missed_gt": missed,
         "spurious_preds": spurious,
-        "params": {"thr": args.thr, "min_area": args.min_area,
-                   "close_kernel": args.close_kernel},
+        "params": {"thr": cfg.postprocess.threshold, "min_area": cfg.postprocess.min_area,
+                   "close_kernel": cfg.postprocess.close_kernel},
     }
     print(json.dumps(report, indent=2))
 

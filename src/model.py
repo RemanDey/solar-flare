@@ -1,24 +1,84 @@
-"""Model factory for filament segmentation."""
+"""Model factory for filament segmentation.
 
-import segmentation_models_pytorch as smp
+Architectures are registered in :data:`ARCHS` and built from a
+:class:`~src.config.ModelConfig`, so swapping backbone / architecture / decoder
+attention is a one-line config change. ``in_channels=1`` because the H-alpha
+observations are grayscale; ``smp`` adapts the pretrained stem by summing kernel
+weights across the RGB axis.
+
+How to run
+----------
+Not executed directly. Used by ``train.py`` / ``infer.py`` / ``evaluate.py``::
+
+    python -m src.train --arch unetpp --encoder efficientnet-b4 --decoder-attention scse
+    # or, equivalently, via config: model.arch / model.encoder / model.decoder_attention
+
+Available architectures: ``unet``, ``unetpp``, ``deeplabv3plus``, ``fpn``, ``pan``.
+"""
+
 import torch
+from segmentation_models_pytorch import (
+    Unet, UnetPlusPlus, DeepLabV3Plus, FPN, PAN,
+)
+
+from .config import ModelConfig
 
 
-def build_model(arch="unet", encoder="resnet34", in_channels=1):
-    """Build a binary segmentation network.
-
-    U-Net with an ImageNet-pretrained encoder. ``in_channels=1`` because the
-    H-alpha observations are grayscale; smp adapts the pretrained stem by
-    summing kernel weights across the RGB axis.
-    """
-    cls = {"unet": smp.Unet, "unetpp": smp.UnetPlusPlus}[arch]
-    return cls(
-        encoder_name=encoder,
-        encoder_weights="imagenet",
-        in_channels=in_channels,
-        classes=1,
+def _base_kwargs(cfg: ModelConfig) -> dict:
+    return dict(
+        encoder_name=cfg.encoder,
+        encoder_weights=cfg.encoder_weights,
+        in_channels=cfg.in_channels,
+        classes=cfg.out_channels,
         activation=None,
     )
+
+
+def _build_unet(cfg: ModelConfig):
+    kw = _base_kwargs(cfg)
+    if cfg.decoder_attention:
+        kw["decoder_attention_type"] = cfg.decoder_attention
+    return Unet(**kw)
+
+
+def _build_unetpp(cfg: ModelConfig):
+    kw = _base_kwargs(cfg)
+    if cfg.decoder_attention:
+        kw["decoder_attention_type"] = cfg.decoder_attention
+    return UnetPlusPlus(**kw)
+
+
+def _build_deeplabv3plus(cfg: ModelConfig):
+    return DeepLabV3Plus(**_base_kwargs(cfg))
+
+
+def _build_fpn(cfg: ModelConfig):
+    return FPN(**_base_kwargs(cfg))
+
+
+def _build_pan(cfg: ModelConfig):
+    return PAN(**_base_kwargs(cfg))
+
+
+# name -> builder(cfg) -> nn.Module
+ARCHS = {
+    "unet": _build_unet,
+    "unetpp": _build_unetpp,
+    "deeplabv3plus": _build_deeplabv3plus,
+    "fpn": _build_fpn,
+    "pan": _build_pan,
+}
+
+
+def build_model(cfg: ModelConfig) -> torch.nn.Module:
+    """Build a segmentation network from a ModelConfig."""
+    try:
+        builder = ARCHS[cfg.arch]
+    except KeyError:
+        raise ValueError(
+            f"unknown arch '{cfg.arch}'. choose from {sorted(ARCHS)}"
+        ) from None
+    return builder(cfg)
 
 
 def get_device():
