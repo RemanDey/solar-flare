@@ -7,6 +7,5 @@ __pycache__/
 *.pt
 .DS_Store
 .claude/
-runs/
-submission*.csv
 .vscode
+runs/*/*.pt

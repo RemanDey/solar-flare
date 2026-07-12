@@ -25,9 +25,10 @@ edits**, only a different config file or CLI flag.
 6. [Reproducing a run](#6-reproducing-a-run)
 7. [Switching models (no code changes)](#7-switching-models-no-code-changes)
 8. [Loss, augmentation & post-processing details](#8-loss-augmentation--post-processing-details)
-9. [Tips & troubleshooting](#9-tips--troubleshooting)
+ 9. [Tips & troubleshooting](#9-tips--troubleshooting)
 10. [Submission format](#10-submission-format)
-11. [File layout](#11-file-layout)
+11. [Results](#11-results)
+12. [File layout](#12-file-layout)
 
 ---
 
@@ -402,7 +403,35 @@ Compose any subset via `Config.augment` (list of `{"name": ...}` entries).
 
 ---
 
-## 11. File layout
+## 11. Results
+
+Trained 20 epochs (U-Net, ResNet-34 encoder, 512² filament-biased crops,
+Dice + 0.5·BCE). Post-processing parameters selected by grid sweep on 25
+held-out observations; final numbers below are on the full held-out
+validation split (113 annotated samples, 70 observations never seen in
+training), at full-frame resolution:
+
+| Metric | Value |
+|--------|-------|
+| Mean Dice | **0.662** |
+| Median Dice | 0.686 |
+| 25th-percentile Dice | 0.595 |
+| GT filaments split across >1 prediction (fragmentation) | 66 / ~800 |
+| Predictions merging >1 GT filament | 11 |
+| Post-processing | thr 0.6, min area 60 px, closing kernel 7 |
+
+The test submission (`submission.csv`) contains 2,195 predicted filaments
+across 179 of 180 test frames (the one empty frame, `20200310113230Ch`,
+is a quiet-sun observation from the 2020 solar minimum where the model
+predicts no filament anywhere with probability > 0.05 — a true negative).
+
+Qualitative overlays of predicted instances are in `figures/`:
+
+![example prediction](figures/20140420195854Bh_pred.png)
+
+---
+
+## 12. File layout
 
 ```
 .
