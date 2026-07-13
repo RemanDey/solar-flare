@@ -40,7 +40,7 @@ postprocess:
   min_area: 60
   refine: null
 
-epochs: 50
+epochs: 100
 crop_size: 512
 batch_size: 6
 accum_steps: 1

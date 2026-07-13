@@ -39,12 +39,14 @@ TEST_IMAGES = DATA_ROOT / "test" / "test_images"
 
 @dataclass
 class ModelConfig:
-    arch: str = "unet"                 # unet | unetpp | deeplabv3plus | fpn | pan
+    arch: str = "unet"                 # unet | unetpp | deeplabv3plus | fpn | pan | scssnet
     encoder: str = "resnet34"
     encoder_weights: str = "imagenet"
     decoder_attention: Any = None      # None | "scse"
     in_channels: int = 1
     out_channels: int = 1
+    decoder_channels: tuple = (128, 64, 32, 16)  # SCSS-Net decoder channel progression
+    decoder_dropout: float = 0.0                  # SCSS-Net dropout (applied on deeper levels)
 
 
 @dataclass

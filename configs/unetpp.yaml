@@ -42,7 +42,7 @@ postprocess:
 
 epochs: 50
 crop_size: 512
-batch_size: 6
+batch_size: 2
 accum_steps: 1
 steps_per_epoch: 350
 lr: 3.0e-4

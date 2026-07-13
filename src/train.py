@@ -99,6 +99,10 @@ def _apply_overrides(cfg: Config, args: argparse.Namespace) -> Config:
         cfg.model.encoder = args.encoder
     if args.decoder_attention is not None:
         cfg.model.decoder_attention = args.decoder_attention
+    if args.decoder_channels is not None:
+        cfg.model.decoder_channels = tuple(args.decoder_channels)
+    if args.decoder_dropout is not None:
+        cfg.model.decoder_dropout = args.decoder_dropout
     if args.thr is not None:
         cfg.postprocess.threshold = args.thr
     if args.min_area is not None:
@@ -121,6 +125,8 @@ def main():
     ap.add_argument("--arch", default=None)
     ap.add_argument("--encoder", default=None)
     ap.add_argument("--decoder-attention", dest="decoder_attention", default=None)
+    ap.add_argument("--decoder-channels", dest="decoder_channels", nargs="+", type=int, default=None)
+    ap.add_argument("--decoder-dropout", dest="decoder_dropout", type=float, default=None)
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--steps-per-epoch", type=int, default=None)
     ap.add_argument("--crop-size", dest="crop_size", type=int, default=None)

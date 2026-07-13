@@ -13,7 +13,7 @@ Not executed directly. Used by ``train.py`` / ``infer.py`` / ``evaluate.py``::
     python -m src.train --arch unetpp --encoder efficientnet-b4 --decoder-attention scse
     # or, equivalently, via config: model.arch / model.encoder / model.decoder_attention
 
-Available architectures: ``unet``, ``unetpp``, ``deeplabv3plus``, ``fpn``, ``pan``.
+Available architectures: ``unet``, ``unetpp``, ``deeplabv3plus``, ``fpn``, ``pan``, ``scssnet``.
 """
 
 import torch
@@ -22,6 +22,7 @@ from segmentation_models_pytorch import (
 )
 
 from .config import ModelConfig
+from .scssnet import SCSSNet
 
 
 def _base_kwargs(cfg: ModelConfig) -> dict:
@@ -60,6 +61,17 @@ def _build_pan(cfg: ModelConfig):
     return PAN(**_base_kwargs(cfg))
 
 
+def _build_scssnet(cfg: ModelConfig):
+    return SCSSNet(
+        encoder_name=cfg.encoder,
+        encoder_weights=cfg.encoder_weights,
+        in_channels=cfg.in_channels,
+        out_channels=cfg.out_channels,
+        decoder_channels=cfg.decoder_channels,
+        dropout=cfg.decoder_dropout,
+    )
+
+
 # name -> builder(cfg) -> nn.Module
 ARCHS = {
     "unet": _build_unet,
@@ -67,6 +79,7 @@ ARCHS = {
     "deeplabv3plus": _build_deeplabv3plus,
     "fpn": _build_fpn,
     "pan": _build_pan,
+    "scssnet": _build_scssnet,
 }
 
 
