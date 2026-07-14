@@ -1,15 +1,22 @@
 """Full-frame validation: mean Dice + instance-matching statistics.
 
 Runs (config-driven) inference on the held-out validation observations and
-reports, per annotated sample:
-  * frame-level Dice between the union of predicted instances and the union
-    of ground-truth filaments,
-  * one-to-many / many-to-one correspondences between predicted and
-    ground-truth instances (fragmentation / over-merge diagnostics).
+reports key segmentation metrics per annotated sample:
 
-Usage:
+* **Frame Dice** -- overlap between the union of predicted instances and
+  the union of ground-truth filaments.
+* **Fragmentation** -- ground-truth instances touched by >1 predicted
+  instance (a single filament split into disjoint fragments).
+* **Merge / oversegmentation** -- predicted instances touching >1
+  ground-truth instance.
+* **Missed / spurious** -- ground-truth or predicted instances with zero
+  overlap to the other side.
+
+Usage::
+
     python -m src.evaluate --ckpt runs/unet_r34/best.pt
-    python -m src.evaluate --ckpt runs/unet_r34/best.pt --config cfg.yaml --thr 0.55
+    python -m src.evaluate --ckpt runs/unet_r34/best.pt --thr 0.55
+    python -m src.evaluate --ckpt runs/unet_r34/best.pt --thr otsu --close-kernel 5
 """
 
 import argparse

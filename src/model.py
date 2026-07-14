@@ -1,19 +1,38 @@
 """Model factory for filament segmentation.
 
-Architectures are registered in :data:`ARCHS` and built from a
-:class:`~src.config.ModelConfig`, so swapping backbone / architecture / decoder
-attention is a one-line config change. ``in_channels=1`` because the H-alpha
-observations are grayscale; ``smp`` adapts the pretrained stem by summing kernel
-weights across the RGB axis.
+Aggregates all available architectures (both from ``smp`` and the custom
+:class:`~src.scssnet.SCSSNet`) and exposes a single :func:`build_model`
+entry point driven by :class:`~src.config.ModelConfig`.
+
+Models receive 1-channel grayscale H-alpha images (normalized) and predict
+a single-channel probability map. ``smp`` adapts pretrained RGB stems by
+summing kernel weights across the input channel axis.
+
+Available architectures
+-----------------------
+================  =========================================================
+Name              Builder
+================  =========================================================
+``unet``          :func:`smp.Unet`
+``unetpp``        :func:`smp.UnetPlusPlus`
+``deeplabv3plus`` :func:`smp.DeepLabV3Plus`
+``fpn``           :func:`smp.FPN`
+``pan``           :func:`smp.PAN`
+``scssnet``       :class:`~src.scssnet.SCSSNet` (local custom impl.)
+================  =========================================================
+
+Any ``smp``-compatible encoder can be used (resnet34, efficientnet-b4,
+tu-convnext_tiny, tu-swin_tiny, etc.).
 
 How to run
 ----------
 Not executed directly. Used by ``train.py`` / ``infer.py`` / ``evaluate.py``::
 
     python -m src.train --arch unetpp --encoder efficientnet-b4 --decoder-attention scse
-    # or, equivalently, via config: model.arch / model.encoder / model.decoder_attention
-
-Available architectures: ``unet``, ``unetpp``, ``deeplabv3plus``, ``fpn``, ``pan``, ``scssnet``.
+    # equivalent via config:
+    #   model.arch = unetpp
+    #   model.encoder = efficientnet-b4
+    #   model.decoder_attention = scse
 """
 
 import torch

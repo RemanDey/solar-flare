@@ -21,7 +21,10 @@ current baseline (0.662). Organized into three phases by effort and impact.
 
 **Key insight:** The `configs/unet_resnet34.yaml` already enables Focal loss,
 warmup cosine LR, gradient clipping, TTA, and multi-scale -- but the best run
-predates those additions and used none of them.
+predates those additions and used none of them. Notably, multi-scale with
+`scales=[1.0, 0.5]` may actually *harm* performance (see 1.1 caveat), which
+may partly explain why those config additions didn't outperform the simpler
+baseline.
 
 ---
 
@@ -40,7 +43,16 @@ as-is with 80-100 epochs. These already include:
 - **Multi-scale inference** (`multi_scale=true`, `scales=[1.0, 0.5]`) -- catches
   filaments at multiple resolutions
 
-**Expected gain:** +0.03-0.06 Dice (potentially reaching 0.69-0.72)
+  ⚠️ **Caveat:** All images are the same resolution (2048×2048) with a fixed
+  solar disk (~1036 px radius). At 0.5× (1024×1024), fine barbs (2-3 px at
+  full res) shrink to 1-1.5 px and become invisible. Averaging the 0.5×
+  prediction (near-zero on thin structures) with the 1.0× prediction *dilutes*
+  confidence on fine details, making fragmentation worse. The model also was
+  never trained at 0.5× resolution. If using multi-scale, prefer tighter
+  scales like `[0.9, 1.0, 1.1]` — or skip it and invest elsewhere.
+
+**Expected gain:** +0.02-0.04 Dice from Focal + TTA + LR schedule alone;
+  multi-scale excluded due to the caveat above.
 
 ### 1.2 Add Tversky Loss
 
@@ -370,6 +382,8 @@ loss:
 
 inference:
   threshold: otsu          # Phase 1.6
+  # multi_scale: true      # ⚠️ Avoid with scales=[1.0, 0.5]. Use [0.9, 1.0, 1.1] if at all, or skip.
+  # scales: [0.9, 1.0, 1.1]
   ensemble: []             # Phase 3.2
 
 epochs: 100                # Phase 1.1

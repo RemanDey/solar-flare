@@ -1,17 +1,35 @@
 """Full-frame inference, post-processing, and submission generation.
 
-Usage:
-    python -m src.infer --ckpt runs/unet_r34/best.pt --out submission.csv
-    python -m src.infer --ckpt runs/unet_r34/best.pt --config cfg.yaml
+Usage::
 
-Pipeline per 2048x2048 test frame:
-   1. Sliding-window prediction (overlapping tiles, blended probabilities),
-      optionally with test-time augmentation and/or multi-scale fusion
-      (both driven by ``Config.inference``).
-   2. Optional CRF refinement of the probability map using image pixels.
-   3. Instance extraction: connected components on a morphologically closed
-      copy of the mask, keeping original pixels per instance. Small components
-      are dropped. Components are encoded as COCO RLE counts.
+    python -m src.infer                                         # default checkpoint
+    python -m src.infer --ckpt runs/unet_r34/best.pt --out submission.csv
+    python -m src.infer --ckpt runs/unet_r34/best.pt --config other_cfg.yaml
+    python -m src.infer --ckpt runs/unet_r34/best.pt --thr otsu  # adaptive threshold
+
+Pipeline per 2048x2048 test frame
+----------------------------------
+   1. **Sliding-window prediction** -- overlapping tiles are fed to the
+      model; predictions are blended with a Hann window to avoid seam
+      artifacts. Optionally wrapped in:
+
+      * :class:`TTAWrapper` -- test-time augmentation averaging
+        (rot90, fliplr, etc.)
+      * :class:`MultiScalePredictor` -- runs at multiple resolutions
+        and averages the probability maps
+
+   2. **Adaptive thresholding** (optional) -- when ``Config.postprocess.
+      threshold='otsu'``, the per-image threshold is computed via Otsu's
+      method on the probability distribution *within the solar disk only*,
+      adapting to station-specific contrast levels.
+
+   3. **CRF refinement** (optional) -- :func:`crf_refine` calls
+      DenseCRF to sharpen boundaries using image pixel affinities.
+
+   4. **Instance extraction** -- connected components on a morphologically
+      closed version of the binary mask. Small components (below
+      ``min_area``) are dropped. Each instance is encoded as COCO RLE
+      for the submission CSV.
 
 All parameters come from the checkpoint's embedded Config (falling back to the
 ``--config`` file / CLI), so inference matches the training configuration.
@@ -19,6 +37,7 @@ All parameters come from the checkpoint's embedded Config (falling back to the
 
 import argparse
 import csv
+import dataclasses
 from pathlib import Path
 
 import cv2
@@ -29,6 +48,25 @@ from pycocotools import mask as mask_utils
 from .config import Config, TEST_IMAGES
 from .dataset import IMG_SIZE, normalize, read_gray
 from .model import build_model, get_device
+
+
+def _otsu_threshold(prob):
+    """Otsu threshold computed on the solar disk region only.
+
+    GONG stations have different contrast/noise levels, so a fixed threshold
+    over-segments some frames and under-segments others. Computing Otsu on the
+    model's probability distribution *within the solar disk* adapts per image.
+    """
+    from skimage.filters import threshold_otsu
+    h, w = prob.shape
+    cy, cx = h // 2, w // 2
+    radius = 1036  # solar disk radius in pixels
+    Y, X = np.ogrid[:h, :w]
+    disk_mask = (X - cx) ** 2 + (Y - cy) ** 2 <= radius ** 2
+    prob_disk = prob[disk_mask]
+    if prob_disk.max() - prob_disk.min() < 0.01:
+        return 0.5
+    return float(threshold_otsu(prob_disk))
 
 
 # --- TTA registry: (apply, inverse) on a 2D uint8/float array ----------------
@@ -114,13 +152,28 @@ def crf_refine(prob, img_u8, cfg):
 
 
 class PostProcessor:
+    """Convert a probability map into a list of binary instance masks.
+
+    Steps:
+        1. Resolve adaptive threshold (``"otsu"`` -> float) if needed.
+        2. Optionally run DenseCRF refinement.
+        3. Threshold, close, connected components.
+
+    Parameters
+    ----------
+    cfg : PostProcessConfig
+    """
+
     def __init__(self, cfg):
         self.cfg = cfg
 
     def __call__(self, prob, img_u8):
-        if self.cfg.refine == "crf":
-            prob = crf_refine(prob, img_u8, self.cfg)
-        return _postproc_cc(prob, img_u8, self.cfg)
+        cfg = self.cfg
+        if cfg.threshold == "otsu":
+            cfg = dataclasses.replace(cfg, threshold=_otsu_threshold(prob))
+        if cfg.refine == "crf":
+            prob = crf_refine(prob, img_u8, cfg)
+        return _postproc_cc(prob, img_u8, cfg)
 
 
 # --- Sliding-window prediction ----------------------------------------------
@@ -160,7 +213,20 @@ def predict_full(model, img_u8, device, tile=512, overlap=256, batch_size=8):
 
 
 class TTAWrapper:
-    """Average model predictions over a set of geometric test-time transforms."""
+    """Average model predictions over a set of geometric test-time transforms.
+
+    Each transform in ``transforms`` is applied to the input image before
+    prediction, then inverted on the probability map before averaging.
+
+    Parameters
+    ----------
+    model : nn.Module
+    transforms : list[str]
+        Names of transforms in :data:`TTA` (e.g. ``["rot90", "fliplr"]``).
+    device : torch.device
+    **sw_kwargs
+        Passed to :func:`predict_full` (tile, overlap, batch_size).
+    """
 
     def __init__(self, model, transforms, device, **sw_kwargs):
         self.model = model
@@ -179,7 +245,26 @@ class TTAWrapper:
 
 
 class MultiScalePredictor:
-    """Average a (TTA) predictor over multiple image scales."""
+    """Average a model's predictions across several image resolutions.
+
+    The input image is resized to each scale, the (possibly TTA-wrapped)
+    predictor is called, and the probability map is resized back to the
+    original dimensions before averaging.
+
+    .. warning::
+
+       Scales like ``[1.0, 0.5]`` can **degrade** performance on this dataset
+       because thin filament barbs (2-3 px) become invisible at 0.5x and the
+       averaged prediction dilutes confidence on fine structures. Prefer
+       tighter ranges like ``[0.9, 1.0, 1.1]``.
+
+    Parameters
+    ----------
+    predictor : callable
+        A function ``img_u8 -> prob_map`` (e.g. a :class:`TTAWrapper`).
+    scales : tuple[float]
+        Resizing factors to average over.
+    """
 
     def __init__(self, predictor, scales=(1.0, 0.5)):
         self.predictor = predictor

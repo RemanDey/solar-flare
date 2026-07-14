@@ -9,17 +9,35 @@ sample.
 Filaments cover ~0.1% of a 2048x2048 frame, so training uses random crops at
 native resolution, biased towards crop centers that contain filaments.
 
+Three dataset classes are provided:
+
+1. :class:`FilamentCropDataset`
+   Stage-1 training. Returns random 512x512 crops with filament-biased
+   positioning and configurable augmentation.
+
+2. :class:`FilamentValDataset`
+   Validation. Returns a deterministic tiled grid of crops covering each
+   annotated sample, keeping all filament-positive tiles plus a random
+   sample of empty tiles for balanced loss/Dice monitoring.
+
+3. :class:`FilamentFullFrameDataset`
+   Stage-2 fine-tuning. Returns full 2048x2048 images without cropping.
+   Used after crop-based training to let the model learn coherent
+   full-frame predictions without tile-boundary artifacts.
+
 Augmentation is implemented as a small registry of named transforms composed by
-:func:`build_augment` from a config list. ``FilamentCropDataset`` receives the
-resulting callable as ``augment_fn`` rather than hardcoding the pipeline.
+:func:`build_augment` from a config list. Datasets receive the resulting
+callable as ``augment_fn`` rather than hardcoding the pipeline.
+
+Registered augmentation names:
+    ``flip_rot``, ``gamma``, ``contrast``, ``blur``, ``elastic``,
+    ``coarse_dropout``.
 
 How to run
 ----------
-Not executed directly. Used by ``train.py`` (training/val crops) and
+Not executed directly. Used by ``train.py`` (training/val/full-frame) and
 ``evaluate.py`` (ground-truth masks). Configure the augmentation pipeline via
-``Config.augment`` (list of ``{"name": ..., **params}`` entries); registered
-names: ``flip_rot``, ``gamma``, ``contrast``, ``blur``, ``elastic``,
-``coarse_dropout``.
+``Config.augment`` (list of ``{"name": ..., **params}`` entries).
 """
 
 import json
@@ -296,4 +314,32 @@ class FilamentValDataset(Dataset):
         mask_c = mask[y0:y0 + c, x0:x0 + c]
         x = torch.from_numpy(normalize(img_c))[None]
         y = torch.from_numpy(mask_c.astype(np.float32))[None]
+        return x, y
+
+
+class FilamentFullFrameDataset(Dataset):
+    """Full 2048x2048 images without cropping.
+
+    Used for Stage 2 fine-tuning after crop-based training. Each sample
+    returns the entire image and its full-resolution mask, so the model
+    learns to predict coherent full-frame segmentations without tile
+    boundary artifacts.
+    """
+
+    def __init__(self, samples, image_dir, augment_fn=None):
+        self.samples = samples
+        self.image_dir = Path(image_dir)
+        self.augment_fn = augment_fn
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        s = self.samples[idx]
+        img = read_gray(self.image_dir / s["file_name"])
+        mask = anns_to_mask(s["anns"])
+        if self.augment_fn is not None:
+            img, mask = self.augment_fn(img, mask)
+        x = torch.from_numpy(normalize(img))[None]
+        y = torch.from_numpy(mask.astype(np.float32))[None]
         return x, y

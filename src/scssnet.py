@@ -1,3 +1,29 @@
+"""Custom SCSSNet architecture for solar filament segmentation.
+
+SCSSNet is a simple encoder-decoder built on top of any ``smp`` encoder.
+It differs from ``smp.Unet`` in that its decoder can be configured with
+a custom channel progression and per-level dropout, making it lighter than
+the default U-Net decoder.
+
+Architecture::
+
+    Input (1, H, W)
+        │
+    Encoder (smp) ───► features[0..4]
+                            │
+                    SCSSNetDecoder
+                    (bilinear up + skip + DeconvBlock x N)
+                            │
+                       Conv2d(1,1) head
+                            │
+                    Output (1, H, W)
+
+How to run
+----------
+Not executed directly. Instantiated by :func:`src.model.build_model` when
+``Config.model.arch == 'scssnet'``.
+"""
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -5,6 +31,18 @@ from segmentation_models_pytorch.encoders import get_encoder
 
 
 class DeconvBlock(nn.Module):
+    """Two consecutive Conv3x3-BN-ReLU blocks with optional dropout.
+
+    Parameters
+    ----------
+    in_channels : int
+    out_channels : int
+    use_bn : bool
+        Whether to include batch normalisation.
+    dropout : float
+        Dropout probability applied after the second activation (0 = no dropout).
+    """
+
     def __init__(self, in_channels, out_channels, use_bn=True, dropout=0.0):
         super().__init__()
         self.use_dropout = dropout > 0
@@ -24,6 +62,24 @@ class DeconvBlock(nn.Module):
 
 
 class SCSSNetDecoder(nn.Module):
+    """Progressive upsampling decoder with learned skip fusion.
+
+    Iterates through ``decoder_channels`` in order, each level:
+        1. Bilinearly upsamples the previous decoder output.
+        2. Concatenates the corresponding encoder skip feature.
+        3. Applies a :class:`DeconvBlock`.
+
+    Parameters
+    ----------
+    encoder_channels : list[int]
+        Output channels of each encoder stage (from ``smp`` encoder metadata).
+    decoder_channels : tuple[int]
+        Number of output channels for each decoder level (deep to shallow).
+    use_bn : bool
+    dropout : float
+        Dropout applied on the two deepest decoder levels.
+    """
+
     def __init__(self, encoder_channels, decoder_channels, use_bn=True, dropout=0.0):
         super().__init__()
         self.blocks = nn.ModuleList()
@@ -54,6 +110,33 @@ class SCSSNetDecoder(nn.Module):
 
 
 class SCSSNet(nn.Module):
+    """SCSSNet: a lightweight encoder-decoder for filament segmentation.
+
+    Wraps an ``smp`` encoder with a custom :class:`SCSSNetDecoder` and a
+    1x1 convolution head. Supports any encoder that ``smp`` provides.
+
+    Parameters
+    ----------
+    encoder_name : str
+        Name of the ``smp`` encoder (e.g. ``"resnet34"``).
+    encoder_weights : str or None
+        Pretrained weights source.
+    in_channels : int
+        Input image channels (1 for grayscale).
+    out_channels : int
+        Output channels (1 for binary segmentation).
+    decoder_channels : tuple[int]
+        Channel progression of the decoder (deep to shallow).
+    use_bn : bool
+    dropout : float
+        Dropout applied on deeper decoder levels.
+
+    Shape
+    -----
+    * Input: ``(B, 1, H, W)``
+    * Output: ``(B, 1, H, W)`` -- logits (no sigmoid).
+    """
+
     def __init__(
         self,
         encoder_name="resnet34",

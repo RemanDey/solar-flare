@@ -1,13 +1,32 @@
 """Training script for the filament segmentation network.
 
-Usage:
-    python -m src.train                       # default config (unet/resnet34)
-    python -m src.train --config cfg.yaml     # load a YAML config
+Supports a two-stage training strategy:
+
+Stage 1 (crop-based)
+    Standard training on filament-biased 512x512 crops drawn from the
+    full-resolution training images. The :class:`FilamentCropDataset` samples
+    random crops with a configurable bias toward crop centers that contain
+    filaments. The loss is a configurable weighted sum of Dice, Focal, and
+    Tversky losses. The learning rate follows a warmup-then-cosine schedule.
+    Best and last checkpoints are saved to ``runs/<name>/``.
+
+Stage 2 (full-frame fine-tuning, optional)
+    When ``--full-frame-epochs N`` (or ``Config.full_frame_epochs``) is set,
+    training continues for N additional epochs on **full 2048x2048 images**
+    (batch size 1, lower learning rate). This eliminates the train-test
+    distribution shift caused by sliding-window inference on crops, directly
+    addressing fragmentation from tile-boundary artifacts.
+
+Usage::
+
+    python -m src.train                                    # defaults (unet/resnet34)
+    python -m src.train --config configs/unet_resnet34.yaml
     python -m src.train --config cfg.yaml --epochs 80 --lr 2e-4
+    python -m src.train --config cfg.yaml --full-frame-epochs 5   # enable Stage 2
 
 Every hyperparameter lives in :class:`src.config.Config`; CLI flags override
 the loaded config. Checkpoints (last + best validation Dice) and the resolved
-config are written to runs/<name>/.
+config are written to ``runs/<name>/``.
 """
 
 import argparse
@@ -20,7 +39,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from .config import Config, TRAIN_JSON, TRAIN_IMAGES
-from .dataset import FilamentCropDataset, FilamentValDataset, load_coco, split_by_file, build_augment
+from .dataset import FilamentCropDataset, FilamentFullFrameDataset, FilamentValDataset, load_coco, split_by_file, build_augment
 from .model import build_model, get_device
 
 LOSSES = {}
@@ -49,7 +68,14 @@ def _tversky(alpha=0.3, beta=0.7, **kw):
 
 
 class CompositeLoss(nn.Module):
-    """Weighted sum of registered losses."""
+    """Weighted sum of loss functions.
+
+    Parameters
+    ----------
+    components : list of (nn.Module, float)
+        (loss function, weight) pairs. The overall loss is
+        ``sum(w * loss(logits, target) for loss, w in components)``.
+    """
 
     def __init__(self, components):
         super().__init__()
@@ -88,6 +114,7 @@ def _apply_overrides(cfg: Config, args: argparse.Namespace) -> Config:
         "warmup_epochs": "warmup_epochs", "grad_clip_norm": "grad_clip_norm",
         "val_frac": "val_frac", "workers": "workers", "pos_bias": "pos_bias",
         "steps_per_epoch": "steps_per_epoch", "accum_steps": "accum_steps",
+        "full_frame_epochs": "full_frame_epochs", "full_frame_lr": "full_frame_lr",
     }
     for flag, attr in mapping.items():
         val = getattr(args, flag, None)
@@ -145,6 +172,8 @@ def main():
     ap.add_argument("--tile", type=int, default=None)
     ap.add_argument("--overlap", type=int, default=None)
     ap.add_argument("--focal-weight", dest="focal_weight", type=float, default=None)
+    ap.add_argument("--full-frame-epochs", dest="full_frame_epochs", type=int, default=None)
+    ap.add_argument("--full-frame-lr", dest="full_frame_lr", type=float, default=None)
     ap.add_argument("--resume", default=None, help="checkpoint to resume weights from")
     args = ap.parse_args()
 
@@ -243,6 +272,66 @@ def main():
             best_dice = va_dice
             torch.save({"model": model.state_dict(), "epoch": epoch,
                         "val_dice": va_dice, "config": cfg.to_dict()}, out_dir / "best.pt")
+
+    print(f"stage 1 done. best val dice {best_dice:.4f} -> {out_dir/'best.pt'}")
+
+    # --- Stage 2: Full-frame fine-tune ---------------------------------------
+    # After crop-based training, fine-tune on full-resolution images to
+    # eliminate tile-boundary artifacts that cause fragmentation.
+    # Uses batch_size=1 (full 2048x2048 per sample) and a lower LR.
+    # No augmentation is applied (the model should learn to predict
+    # coherent full-frame segmentations as-is).
+    if cfg.full_frame_epochs > 0:
+        print(f"\nstage 2: full-frame fine-tune for {cfg.full_frame_epochs} epochs, "
+              f"lr={cfg.full_frame_lr:.2e}")
+        ff_ds = FilamentFullFrameDataset(train_samples, TRAIN_IMAGES, augment_fn=None)
+        ff_val_ds = FilamentFullFrameDataset(val_samples, TRAIN_IMAGES, augment_fn=None)
+        ff_dl = DataLoader(ff_ds, batch_size=1, num_workers=cfg.workers,
+                           persistent_workers=cfg.workers > 0)
+        ff_val_dl = DataLoader(ff_val_ds, batch_size=1, num_workers=cfg.workers,
+                               persistent_workers=cfg.workers > 0)
+        ff_opt = torch.optim.AdamW(model.parameters(), lr=cfg.full_frame_lr,
+                                   weight_decay=cfg.weight_decay)
+
+        for epoch in range(1, cfg.full_frame_epochs + 1):
+            model.train()
+            t0, tr_loss, n = time.time(), 0.0, 0
+            ff_opt.zero_grad(set_to_none=True)
+            for x, y in ff_dl:
+                x, y = x.to(device), y.to(device)
+                logits = model(x)
+                loss = criterion(logits, y)
+                loss.backward()
+                if cfg.grad_clip_norm > 0:
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm)
+                ff_opt.step()
+                ff_opt.zero_grad(set_to_none=True)
+                tr_loss += loss.item()
+                n += 1
+
+            model.eval()
+            va_loss, va_dice, m = 0.0, 0.0, 0
+            with torch.no_grad():
+                for x, y in ff_val_dl:
+                    x, y = x.to(device), y.to(device)
+                    logits = model(x)
+                    va_loss += criterion(logits, y).item()
+                    va_dice += dice_from_logits(logits, y)
+                    m += 1
+            va_loss, va_dice = va_loss / m, va_dice / m
+            dt = time.time() - t0
+            print(f"  ff epoch {epoch:3d}/{cfg.full_frame_epochs}  "
+                  f"train_loss {tr_loss/n:.4f}  val_loss {va_loss:.4f}  "
+                  f"val_dice {va_dice:.4f}  {dt:.0f}s", flush=True)
+
+            torch.save({"model": model.state_dict(), "epoch": epoch,
+                        "val_dice": va_dice, "config": cfg.to_dict()},
+                       out_dir / "last.pt")
+            if va_dice > best_dice:
+                best_dice = va_dice
+                torch.save({"model": model.state_dict(), "epoch": epoch,
+                            "val_dice": va_dice, "config": cfg.to_dict()},
+                           out_dir / "best.pt")
 
     print(f"done. best val dice {best_dice:.4f} -> {out_dir/'best.pt'}")
 

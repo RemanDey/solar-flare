@@ -7,13 +7,26 @@ via CLI flags. Keeping the config in one place is what makes the model, loss,
 augmentation, post-processing and training hyperparameters swappable without
 editing any source file.
 
+Config structure::
+
+    Config
+    ├── model          -> ModelConfig        (architecture, encoder, channels)
+    ├── loss           -> LossConfig         (per-loss weights & parameters)
+    ├── inference      -> InferenceConfig    (tiling, TTA, multi-scale)
+    ├── postprocess    -> PostProcessConfig  (threshold, closing, CRF)
+    ├── augment        -> list[dict]         (augmentation pipeline entries)
+    ├── epochs / lr / batch_size / ...       (training hyperparameters)
+    └── full_frame_epochs / full_frame_lr    (Stage 2 fine-tuning)
+
 How to run
 ----------
 The Config is produced automatically from defaults; no config file is required::
 
-    python -m src.train                 # uses default Config (= unet/resnet34)
-    python -m src.train --config cfg.yaml --epochs 80 --lr 2e-4
-    python -m src.infer --ckpt runs/<name>/best.pt --config cfg.yaml
+    python -m src.train                          # uses default Config (= unet/resnet34)
+    python -m src.train --config cfg.yaml        # load a full config
+    python -m src.train --config cfg.yaml --epochs 80 --lr 2e-4   # selective override
+    python -m src.infer --ckpt runs/<name>/best.pt                # config from checkpoint
+    python -m src.infer --ckpt runs/<name>/best.pt --config cfg.yaml  # override
 
 Every CLI flag overrides the loaded config (see each script's ``--help``).
 Trainings save the resolved config to ``runs/<name>/config.yaml`` (and ``.json``)
@@ -39,44 +52,65 @@ TEST_IMAGES = DATA_ROOT / "test" / "test_images"
 
 @dataclass
 class ModelConfig:
+    """Architecture and encoder parameters for the segmentation network.
+
+    Supports all ``smp`` encoders (resnet34, efficientnet-b4, tu-convnext_tiny,
+    tu-swin_tiny, etc.) via the ``encoder`` field. grayscale images are handled
+    by setting ``in_channels=1`` (smp sums the first RGB stem weights).
+    """
     arch: str = "unet"                 # unet | unetpp | deeplabv3plus | fpn | pan | scssnet
-    encoder: str = "resnet34"
-    encoder_weights: str = "imagenet"
-    decoder_attention: Any = None      # None | "scse"
-    in_channels: int = 1
-    out_channels: int = 1
-    decoder_channels: tuple = (128, 64, 32, 16)  # SCSS-Net decoder channel progression
-    decoder_dropout: float = 0.0                  # SCSS-Net dropout (applied on deeper levels)
+    encoder: str = "resnet34"          # any smp/timm encoder name
+    encoder_weights: str = "imagenet"  # pretrained weights source, or None
+    decoder_attention: Any = None      # None | "scse" (only smp architectures)
+    in_channels: int = 1               # grayscale input
+    out_channels: int = 1              # binary segmentation
+    decoder_channels: tuple = (128, 64, 32, 16)  # SCSSNet decoder channel progression
+    decoder_dropout: float = 0.0       # SCSSNet dropout (applied on deeper decoder levels)
 
 
 @dataclass
 class LossConfig:
+    """Configuration for the composite loss function.
+
+    Loss = dice_weight * Dice + focal_weight * Focal + tversky_weight * Tversky.
+
+    Tversky's ``beta > alpha`` penalises false negatives harder, which directly
+    addresses the "missed filaments" and "fragmented filaments" failure modes.
+    """
     dice_weight: float = 1.0
     focal_weight: float = 0.0
     focal_alpha: float = 0.25
     focal_gamma: float = 2.0
     tversky_weight: float = 0.0
-    tversky_alpha: float = 0.3
-    tversky_beta: float = 0.7
+    tversky_alpha: float = 0.3         # weight on false positives
+    tversky_beta: float = 0.7          # weight on false negatives
 
 
 @dataclass
 class InferenceConfig:
-    tile: int = 512
-    overlap: int = 256
-    batch_size: int = 8
-    tta: bool = False
+    """Inference pipeline parameters: tiling, TTA, multi-scale."""
+    tile: int = 512                    # sliding-window tile size
+    overlap: int = 256                 # tile overlap (stride = tile - overlap)
+    batch_size: int = 8                # tiles per forward pass
+    tta: bool = False                  # test-time augmentation (rot90 + fliplr)
     tta_transforms: List[str] = field(default_factory=lambda: ["rot90", "fliplr"])
     multi_scale: bool = False
     scales: List[float] = field(default_factory=lambda: [1.0, 0.5])
+    # NOTE: scales like [1.0, 0.5] can hurt fine-structure predictions because
+    # thin barbs vanish at 0.5x. Prefer [0.9, 1.0, 1.1] if using multi-scale.
 
 
 @dataclass
 class PostProcessConfig:
-    threshold: float = 0.5
-    close_kernel: int = 7
-    min_area: int = 60
-    refine: Any = None                  # None | "crf"
+    """Post-processing parameters for turning probability maps into instances.
+
+    When ``threshold='otsu'``, the threshold is computed per image via Otsu's
+    method on the probability distribution within the solar disk only.
+    """
+    threshold: Any = 0.5                # float cutoff, or "otsu" for adaptive per-image
+    close_kernel: int = 7               # morphological closing kernel size
+    min_area: int = 60                  # minimum connected-component area (pixels)
+    refine: Any = None                  # None | "crf" (DenseCRF refinement)
 
 
 def _coerce_dc(dc_type, data: dict):
@@ -105,6 +139,29 @@ def _coerce_dc(dc_type, data: dict):
 
 @dataclass
 class Config:
+    """Top-level configuration describing a complete training/inference run.
+
+    Sub-configs
+    -----------
+    * :class:`ModelConfig` -- ``model`` field
+    * :class:`LossConfig` -- ``loss`` field
+    * :class:`InferenceConfig` -- ``inference`` field
+    * :class:`PostProcessConfig` -- ``postprocess`` field
+    * ``augment`` -- list of augmentation dicts (see :mod:`src.dataset`)
+
+    Training fields
+    ---------------
+    - ``epochs``: number of crop-based training epochs (Stage 1)
+    - ``crop_size``: random crop size for Stage 1
+    - ``batch_size`` / ``accum_steps`` / ``lr`` / ``weight_decay``
+    - ``warmup_epochs``: linear warmup before cosine decay
+    - ``grad_clip_norm``: gradient clipping (0 = disabled)
+    - ``val_frac``: fraction of unique observations held out for validation
+    - ``pos_bias``: probability that a crop is centered on a filament
+    - ``full_frame_epochs`` / ``full_frame_lr``: Stage 2 fine-tuning on
+      full-resolution images (batch size forced to 1). Set ``full_frame_epochs>0``
+      to enable.
+    """
     name: str = "experiment"
     model: ModelConfig = field(default_factory=ModelConfig)
     loss: LossConfig = field(default_factory=LossConfig)
@@ -130,6 +187,13 @@ class Config:
     val_frac: float = 0.1
     workers: int = 4
     pos_bias: float = 0.85
+
+    # Full-frame fine-tuning (Stage 2).
+    # After crop-based training, if full_frame_epochs > 0, the model is
+    # fine-tuned on full 2048x2048 images (batch_size=1, lr=full_frame_lr)
+    # to eliminate tile-boundary artifacts.
+    full_frame_epochs: int = 0
+    full_frame_lr: float = 1e-5
 
     # --- Serialization ---------------------------------------------------
     def to_dict(self) -> dict:
