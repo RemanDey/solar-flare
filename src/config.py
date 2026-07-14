@@ -110,7 +110,36 @@ class PostProcessConfig:
     threshold: Any = 0.5                # float cutoff, or "otsu" for adaptive per-image
     close_kernel: int = 7               # morphological closing kernel size
     min_area: int = 60                  # minimum connected-component area (pixels)
-    refine: Any = None                  # None | "crf" (DenseCRF refinement)
+    refine: Any = None                  # None | "crf" | "crop_unet" (refinement method)
+    refine_ckpt: str = "runs/refiner/best.pt"
+    refine_crop_size: int = 256
+    refine_context: float = 1.8
+    refine_threshold: float = 0.55
+    merge_iou_threshold: float = 0.35
+
+
+@dataclass
+class RefinerConfig:
+    """Configuration for training the CropUNet refiner.
+
+    The refiner is a ResNet-18 based U-Net that takes 256x256 RGB crops
+    (with ImageNet normalization) and produces refined binary masks.
+    It is trained on crops extracted via ``square_bounds()`` around each
+    ground-truth filament, with 1.8x context.
+    """
+    enabled: bool = False
+    arch: str = "crop_unet"
+    crop_size: int = 256
+    context: float = 1.8
+    threshold: float = 0.55
+    epochs: int = 8
+    batch_size: int = 16
+    lr: float = 3e-4
+    weight_decay: float = 1e-4
+    workers: int = 4
+    val_frac: float = 0.1
+    bce_weight: float = 0.5
+    dice_weight: float = 0.5
 
 
 def _coerce_dc(dc_type, data: dict):

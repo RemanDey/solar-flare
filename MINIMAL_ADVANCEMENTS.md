@@ -78,6 +78,102 @@ Expected gain: **+0.01–0.02 Dice** (directly addresses fragmentation)
 
 ---
 
+---
+
+## 5. CropUNet Refinement (two-stage detector + refiner)
+
+**Problem:** Even with all the above improvements, the single-stage segmentation
+struggles with fine-scale barbs and fragmented instances because the model must
+trade off full-frame context against native-resolution detail.
+
+**Solution:** A two-stage pipeline ported from the best-performing submission:
+
+1. **First pass:** Existing sliding-window U-Net produces coarse instance masks.
+2. **Per-instance cropping:** Each mask is wrapped with 1.8× context using
+   `square_bounds()` and cropped to a 256×256 patch.
+3. **CropUNet refiner:** A lightweight ResNet-18 based U-Net re-segments each
+   crop at native resolution, recovering fine structures lost in the global pass.
+4. **Aggregation:** Refined crops are placed back and overlapping instances are
+   merged via IoU adjacency graph (`merge_overlaps()`).
+
+### What was added
+
+| Component | File | Description |
+|-----------|------|-------------|
+| `square_bounds()` | `src/dataset.py` | Context-aware square cropping around instance masks |
+| `merge_overlaps()` | `src/dataset.py` | IoU-graph-based merging of overlapping instances |
+| `RefinerCropDataset` | `src/dataset.py` | Creates 256×256 crops around ground-truth filaments |
+| `CropUNet` | `src/refiner.py` | ResNet-18 encoder + U-Net decoder for crop refinement |
+| `train_refiner()` | `src/refiner.py` | Training loop (BCE + Dice loss, validation) |
+| `refine_instances()` | `src/refiner.py` | Inference-time refinement of instance masks |
+| `load_refiner()` | `src/infer.py` | Checkpoint loading |
+| `DiceMeter` | `src/metrics.py` | Accumulated Dice tracking |
+
+### How to train the refiner
+
+```bash
+python -m src.train --train-refiner \
+    --refiner-epochs 8 \
+    --refiner-batch-size 16 \
+    --refiner-lr 3e-4 \
+    --refiner-crop-size 256 \
+    --refiner-context 1.8 \
+    --refiner-out runs/refiner
+```
+
+This creates filament-centered 256×256 crops from the training set using
+`square_bounds()` with 1.8× context, then trains the CropUNet for 8 epochs
+with BCE + Dice loss (50/50 weighting). The best checkpoint by validation
+Dice is saved to `runs/refiner/best.pt`.
+
+### How to use the refiner during inference
+
+```bash
+python -m src.infer --ckpt runs/unet_r34/best.pt \
+    --refine crop_unet  \
+    --thr 0.5
+```
+
+Or set in config:
+```yaml
+postprocess:
+  refine: crop_unet
+  refine_ckpt: runs/refiner/best.pt
+  refine_crop_size: 256
+  refine_context: 1.8
+  refine_threshold: 0.55
+  merge_iou_threshold: 0.35
+```
+
+### How it works at test time
+
+```
+full-frame image
+    │
+    ▼
+sliding-window U-Net → probability map
+    │
+    ▼
+threshold + CC → N instance masks
+    │
+    ▼ (if refine == "crop_unet")
+for each mask:
+    square_bounds() → 256×256 crop (1.8× context)
+    CropUNet → refined mask
+    place back in full frame
+    │
+    ▼
+merge_overlaps(iou_thresh=0.35) → final instances
+    │
+    ▼
+RLE encode → CSV submission
+```
+
+Expected gain: **+0.03–0.06 Dice** (directly addresses fine-scale barbs and
+fragmentation)
+
+---
+
 ## Summary of Required Config Changes
 
 ```yaml
@@ -96,6 +192,11 @@ inference:
 # For full-frame fine-tune, add to any config (optional):
 # full_frame_epochs: 5
 # full_frame_lr: 1e-5
+
+# For CropUNet refinement (optional, requires training refiner first):
+# postprocess:
+#   refine: crop_unet
+#   refine_ckpt: runs/refiner/best.pt
 ```
 
 ---
@@ -109,7 +210,8 @@ inference:
 | + Otsu thresholding | +0.01–0.02 | ~0.682–0.702 |
 | + Full-frame fine-tune | +0.01–0.02 | ~0.692–0.722 |
 | + Train 80–100 epochs | +0.02–0.04 | ~0.712–0.762 |
+| + CropUNet refinement | +0.03–0.06 | ~0.742–0.822 |
 
-All four improvements are additive (they address different failure modes) and
-require no architectural changes — just config tweaks and one extra training
-stage.
+All improvements are additive (they address different failure modes) and
+require no architectural changes to the base model — the refiner is an
+optional post-processing stage.

@@ -46,8 +46,9 @@ import torch
 from pycocotools import mask as mask_utils
 
 from .config import Config, TEST_IMAGES
-from .dataset import IMG_SIZE, normalize, read_gray
+from .dataset import IMG_SIZE, merge_overlaps, normalize, read_gray
 from .model import build_model, get_device
+from .refiner import refine_instances
 
 
 def _otsu_threshold(prob):
@@ -173,7 +174,13 @@ class PostProcessor:
             cfg = dataclasses.replace(cfg, threshold=_otsu_threshold(prob))
         if cfg.refine == "crf":
             prob = crf_refine(prob, img_u8, cfg)
-        return _postproc_cc(prob, img_u8, cfg)
+        instances = _postproc_cc(prob, img_u8, cfg)
+        # IoU-based merging of overlapping instances
+        if len(instances) > 1 and cfg.merge_iou_threshold > 0:
+            inst_arr = np.stack(instances, axis=0)
+            merged = merge_overlaps(inst_arr, iou_thresh=cfg.merge_iou_threshold)
+            instances = [merged[i] for i in range(merged.shape[0])]
+        return instances
 
 
 # --- Sliding-window prediction ----------------------------------------------
@@ -304,6 +311,19 @@ def encode_rle(inst_mask):
     return rle["counts"].decode("ascii")
 
 
+def load_refiner(ckpt_path, device):
+    """Load a trained CropUNet refiner checkpoint."""
+    from .refiner import CropUNet
+    model = CropUNet(in_channels=3)
+    state = torch.load(ckpt_path, map_location="cpu")
+    # Strip 'module.' prefix from DDP checkpoints
+    if any(k.startswith("module.") for k in state):
+        state = {k.replace("module.", ""): v for k, v in state.items()}
+    model.load_state_dict(state)
+    model.eval().to(device)
+    return model
+
+
 def load_model(ckpt_path, device, config_path=None):
     ckpt = torch.load(ckpt_path, map_location="cpu")
     if "config" in ckpt and ckpt["config"]:
@@ -358,6 +378,16 @@ def main():
     predictor = build_predictor(model, cfg, device)
     post = PostProcessor(cfg.postprocess)
 
+    # Load refiner if configured
+    refiner = None
+    if cfg.postprocess.refine == "crop_unet":
+        ckpt = cfg.postprocess.refine_ckpt
+        if Path(ckpt).exists():
+            refiner = load_refiner(ckpt, device)
+            print(f"  Loaded refiner from {ckpt}")
+        else:
+            print(f"  WARNING: refiner checkpoint {ckpt} not found, skipping refiner")
+
     image_paths = sorted(Path(args.images).glob("*.jpeg"))
     print(f"{len(image_paths)} test frames, device {device}, "
           f"tta={cfg.inference.tta} ms={cfg.inference.multi_scale} refine={cfg.postprocess.refine}")
@@ -367,6 +397,16 @@ def main():
         img = read_gray(path)
         prob = predictor(img)
         instances = post(prob, img)
+        # Crop-UNet refinement stage
+        if refiner is not None and len(instances) > 0:
+            inst_arr = np.stack(instances, axis=0)
+            refined = refine_instances(
+                prob, inst_arr, img, refiner, device,
+                crop_size=cfg.postprocess.refine_crop_size,
+                context=cfg.postprocess.refine_context,
+                threshold=cfg.postprocess.refine_threshold,
+            )
+            instances = [refined[i] for i in range(refined.shape[0])]
         stem = path.stem
         for j, inst in enumerate(instances, 1):
             rows.append((f"{stem}_{j}", encode_rle(inst)))

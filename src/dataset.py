@@ -48,6 +48,7 @@ import cv2
 import numpy as np
 import torch
 from pycocotools import mask as mask_utils
+from scipy.ndimage import label
 from torch.utils.data import Dataset
 
 IMG_SIZE = 2048
@@ -314,6 +315,163 @@ class FilamentValDataset(Dataset):
         mask_c = mask[y0:y0 + c, x0:x0 + c]
         x = torch.from_numpy(normalize(img_c))[None]
         y = torch.from_numpy(mask_c.astype(np.float32))[None]
+        return x, y
+
+
+# ── Refiner utilities (ported from best_version.ipynb) ──────────────────────
+
+def square_bounds(mask: np.ndarray, context: float = 1.8, minimum: int = 96) -> tuple:
+    """Return ``(x0, y0, x1, y1)`` of a square crop with context around a mask.
+    
+    The crop is made square (side = max(h, w) * context, clamped to image bounds)
+    so the refiner receives spatially uniform context around the filament.
+    ``minimum`` ensures the crop is never smaller than that many pixels.
+    """
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0:
+        return 0, 0, mask.shape[1], mask.shape[0]
+    x0, x1 = xs.min(), xs.max()
+    y0, y1 = ys.min(), ys.max()
+    h, w = y1 - y0, x1 - x0
+    side = int(max(h, w) * context)
+    side = max(side, minimum)
+    cx, cy = (x0 + x1) // 2, (y0 + y1) // 2
+    half = side // 2
+    H, W = mask.shape
+    x0 = max(0, cx - half)
+    y0 = max(0, cy - half)
+    x1 = min(W, x0 + side)
+    y1 = min(H, y0 + side)
+    # re-adjust in case clamping made it non-square
+    side = max(x1 - x0, y1 - y0)
+    x1 = min(W, x0 + side)
+    y1 = min(H, y0 + side)
+    # final shift to maximize area
+    if x1 - x0 < side and x0 > 0:
+        x0 = max(0, x1 - side)
+    if y1 - y0 < side and y0 > 0:
+        y0 = max(0, y1 - side)
+    return x0, y0, x1, y1
+
+
+def masks_to_boxes(masks: np.ndarray) -> np.ndarray:
+    """Compute axis-aligned bounding boxes from an instance mask array.
+
+    Args:
+        masks: (N, H, W) binary array of instance masks.
+
+    Returns:
+        (N, 4) array of ``[x0, y0, x1, y1]`` boxes.
+    """
+    N = masks.shape[0]
+    boxes = np.zeros((N, 4), dtype=np.int32)
+    for i in range(N):
+        ys, xs = np.where(masks[i] > 0)
+        if len(xs) == 0:
+            continue
+        boxes[i] = [xs.min(), ys.min(), xs.max(), ys.max()]
+    return boxes
+
+
+def merge_overlaps(masks: np.ndarray, iou_thresh: float = 0.35) -> np.ndarray:
+    """Merge instance masks that overlap above ``iou_thresh``.
+
+    Builds a graph where two instances are adjacent if their IoU exceeds
+    the threshold, then merges each connected component. This mirrors the
+    IoU-graph merging from the two-stage pipeline.
+    
+    Args:
+        masks: (N, H, W) binary array of instance masks.
+        iou_thresh: IoU threshold for considering two masks adjacent.
+
+    Returns:
+        (M, H, W) binary array of merged instance masks.
+    """
+    if masks.shape[0] == 0:
+        return masks
+    N = masks.shape[0]
+    adj = {i: set() for i in range(N)}
+    for i in range(N):
+        for j in range(i + 1, N):
+            inter = (masks[i] & masks[j]).sum()
+            union = (masks[i] | masks[j]).sum()
+            iou = inter / max(union, 1)
+            if iou > iou_thresh:
+                adj[i].add(j)
+                adj[j].add(i)
+    visited = set()
+    groups = []
+    for i in range(N):
+        if i in visited:
+            continue
+        stack = [i]
+        group = []
+        while stack:
+            n = stack.pop()
+            if n in visited:
+                continue
+            visited.add(n)
+            group.append(n)
+            for nb in adj[n]:
+                if nb not in visited:
+                    stack.append(nb)
+        groups.append(group)
+    merged = np.zeros((len(groups), *masks.shape[1:]), dtype=np.uint8)
+    for gi, g in enumerate(groups):
+        for n in g:
+            merged[gi] |= masks[n]
+    return merged
+
+
+class RefinerCropDataset(Dataset):
+    """Creates 256x256 crops around each filament for refiner training.
+
+    For every ground-truth filament in the dataset, ``square_bounds()``
+    extracts a square crop with 1.8x context, resized to ``crop_size``.
+    The crop is RGB (3-channel, grayscale replicated) with ImageNet
+    normalization applied inside the model, so the dataset returns raw
+    normalized grayscale values (channel replicated).
+    """
+
+    def __init__(self, samples, image_dir, crop_size=256, context=1.8,
+                 augment_fn=None):
+        self.samples = samples
+        self.image_dir = Path(image_dir)
+        self.crop_size = crop_size
+        self.context = context
+        self.augment_fn = augment_fn
+        self.index = []
+        for s in samples:
+            mask = anns_to_mask(s["anns"])
+            instances = label(mask)
+            for inst_id in range(1, instances.max() + 1):
+                inst = (instances == inst_id)
+                bnds = square_bounds(inst.astype(np.uint8), context=self.context)
+                self.index.append((s, bnds))
+
+    def __len__(self):
+        return len(self.index)
+
+    def __getitem__(self, i):
+        s, (x0, y0, x1, y1) = self.index[i]
+        img = read_gray(self.image_dir / s["file_name"])
+        mask = anns_to_mask(s["anns"])
+        crop_img = img[y0:y1, x0:x1]
+        crop_mask = mask[y0:y1, x0:x1].astype(np.float32)
+        # Resize to crop_size (keep img as uint8 for augmentation compat)
+        crop_img = cv2.resize(crop_img, (self.crop_size, self.crop_size),
+                              interpolation=cv2.INTER_LINEAR)
+        crop_mask = cv2.resize(crop_mask, (self.crop_size, self.crop_size),
+                               interpolation=cv2.INTER_NEAREST)
+        if self.augment_fn is not None:
+            crop_img, crop_mask = self.augment_fn(crop_img, (crop_mask * 255).astype(np.uint8))
+            crop_mask = crop_mask.astype(np.float32) / 255.0
+        # Normalize: channel-wise normalization to ~[-1, 1]
+        crop_img = normalize(crop_img)
+        # Replicate grayscale to 3 channels (model expects RGB)
+        img_3ch = np.stack([crop_img] * 3, axis=0)
+        x = torch.from_numpy(img_3ch.astype(np.float32))
+        y = torch.from_numpy(crop_mask.astype(np.float32))[None]
         return x, y
 
 

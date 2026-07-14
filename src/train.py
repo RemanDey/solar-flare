@@ -155,7 +155,7 @@ def main():
     ap.add_argument("--decoder-channels", dest="decoder_channels", nargs="+", type=int, default=None)
     ap.add_argument("--decoder-dropout", dest="decoder_dropout", type=float, default=None)
     ap.add_argument("--epochs", type=int, default=None)
-    ap.add_argument("--steps-per-epoch", type=int, default=None)
+    ap.add_argument("--steps-per-epoch", dest="steps_per_epoch", type=int, default=None)
     ap.add_argument("--crop-size", dest="crop_size", type=int, default=None)
     ap.add_argument("--batch-size", type=int, default=None)
     ap.add_argument("--accum-steps", dest="accum_steps", type=int, default=None)
@@ -175,12 +175,47 @@ def main():
     ap.add_argument("--full-frame-epochs", dest="full_frame_epochs", type=int, default=None)
     ap.add_argument("--full-frame-lr", dest="full_frame_lr", type=float, default=None)
     ap.add_argument("--resume", default=None, help="checkpoint to resume weights from")
+    ap.add_argument("--train-refiner", dest="train_refiner", action="store_true",
+                    help="train the CropUNet refiner instead of the main model")
+    ap.add_argument("--refiner-epochs", dest="refiner_epochs", type=int, default=8)
+    ap.add_argument("--refiner-batch-size", dest="refiner_batch_size", type=int, default=16)
+    ap.add_argument("--refiner-lr", dest="refiner_lr", type=float, default=3e-4)
+    ap.add_argument("--refiner-crop-size", dest="refiner_crop_size", type=int, default=256)
+    ap.add_argument("--refiner-context", dest="refiner_context", type=float, default=1.8)
+    ap.add_argument("--refiner-bce-weight", dest="refiner_bce_weight", type=float, default=0.5)
+    ap.add_argument("--refiner-dice-weight", dest="refiner_dice_weight", type=float, default=0.5)
+    ap.add_argument("--refiner-out", dest="refiner_out", default="runs/refiner")
     args = ap.parse_args()
 
     cfg = Config.from_yaml(args.config) if args.config else Config()
     cfg = _apply_overrides(cfg, args)
 
     device = get_device()
+
+    # ── Refiner training mode ──────────────────────────────────────────────
+    if args.train_refiner:
+        from .config import RefinerConfig
+        from .refiner import train_refiner
+        rc = RefinerConfig(
+            epochs=args.refiner_epochs,
+            batch_size=args.refiner_batch_size,
+            lr=args.refiner_lr,
+            crop_size=args.refiner_crop_size,
+            context=args.refiner_context,
+            bce_weight=args.refiner_bce_weight,
+            dice_weight=args.refiner_dice_weight,
+            workers=args.workers or cfg.workers,
+            val_frac=cfg.val_frac,
+        )
+        print(f"Training CropUNet refiner: {rc.epochs} epochs, lr={rc.lr:.2e}, "
+              f"batch={rc.batch_size}, crop={rc.crop_size}, context={rc.context}")
+        best_path = train_refiner(
+            TRAIN_JSON, TRAIN_IMAGES, rc, device=device,
+            run_dir=args.refiner_out,
+        )
+        print(f"Refiner training complete. Best checkpoint: {best_path}")
+        return
+
     print(f"device: {device}  arch: {cfg.model.arch}/{cfg.model.encoder}  "
           f"attn: {cfg.model.decoder_attention}")
 
