@@ -118,6 +118,9 @@ def main():
                     help="multi-annotator consensus soft labels (Improvement D)")
     ap.add_argument("--preprocess", default="none", choices=PREPROCESS_MODES,
                     help="photometric preprocessing (Improvement I)")
+    ap.add_argument("--amp", action="store_true",
+                    help="fp16 mixed-precision training (big speedup on "
+                         "tensor-core GPUs such as the T4)")
     ap.add_argument("--dry-run", action="store_true",
                     help="print the resolved plan and exit without training")
     args = ap.parse_args()
@@ -137,9 +140,10 @@ def main():
     device = get_device()
     print(f"device: {device}  arch: {cfg.model.arch}/{cfg.model.encoder}  "
           f"out_channels: {cfg.model.out_channels}")
+    use_amp = args.amp and device.type == "cuda"
     print(f"improvements: ema={args.ema_decay or 'off'} spine={args.spine} "
           f"(w={args.spine_weight}) soft_labels={args.soft_labels} "
-          f"preprocess={args.preprocess}")
+          f"preprocess={args.preprocess} amp={use_amp}")
 
     samples, file_names = load_coco(TRAIN_JSON)
     train_samples, val_samples, val_files = split_by_file(samples, file_names, cfg.val_frac)
@@ -182,6 +186,7 @@ def main():
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=cfg.epochs)
 
     ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0 else None
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
     out_dir = Path("runs") / cfg.name
     cfg.save(out_dir)
@@ -192,12 +197,15 @@ def main():
         t0, tr_loss, n = time.time(), 0.0, 0
         for x, y in train_dl:
             x, y = x.to(device), y.to(device)
-            loss = criterion(model(x), y)
+            with torch.autocast("cuda", dtype=torch.float16, enabled=use_amp):
+                loss = criterion(model(x), y)
             opt.zero_grad(set_to_none=True)
-            loss.backward()
+            scaler.scale(loss).backward()
             if cfg.grad_clip_norm > 0:
+                scaler.unscale_(opt)
                 torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip_norm)
-            opt.step()
+            scaler.step(opt)
+            scaler.update()
             if ema is not None:
                 ema.update(model)
             tr_loss += loss.item()

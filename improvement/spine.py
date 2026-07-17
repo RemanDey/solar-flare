@@ -162,6 +162,8 @@ class SpineAuxLoss(nn.Module):
         self.spine_weight = spine_weight
 
     def forward(self, logits, target):
-        main = self.base(logits[:, :1], target[:, :1])
-        aux = self.spine(logits[:, 1:2], target[:, 1:2])
+        # .contiguous(): channel slices are strided views, and the focal loss
+        # inside the base criterion flattens with .view(-1).
+        main = self.base(logits[:, :1].contiguous(), target[:, :1].contiguous())
+        aux = self.spine(logits[:, 1:2].contiguous(), target[:, 1:2].contiguous())
         return main + self.spine_weight * aux
