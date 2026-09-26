@@ -1,11 +1,49 @@
-.venv/
-data_zip/
-MAGFiLO_1.0_Kaggle_2026/
-data/
-__pycache__/
-*.pth
+# Model weights and exported inference models
 *.pt
-.DS_Store
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.engine
+*.weights
+*.tflite
+*.pb
+*.mlmodel
+*.torchscript
+
+# Training output and experiment tracking
+runs/
+checkpoints/
+outputs/
+logs/
+wandb/
+mlruns/
+*.log
+events.out.tfevents.*
+submission*.csv
+
+# Local datasets and downloaded archives
+data/
+data_zip/
+datasets/
+MAGFiLO_1.0_Kaggle_2026/
+*.zip
+*.tar
+*.tar.gz
+
+# Python environments and caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Editor, assistant, and operating-system files
 .claude/
-.vscode
-runs/*/*.pt
+.vscode/
+.idea/
+.DS_Store

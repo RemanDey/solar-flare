@@ -1,7 +1,0 @@
-device: cuda  arch: deeplabv3plus/resnet34  attn: None
-samples: 1041 train / 113 val (70 held-out observations)
-val tiles: 841
-epoch   1/50  train_loss 0.9884  val_loss 0.9394  val_dice 0.4611  131s
-epoch   2/50  train_loss 0.7399  val_loss 0.5880  val_dice 0.6068  122s
-epoch   3/50  train_loss 0.4424  val_loss 0.4417  val_dice 0.6040  128s
-epoch   4/50  train_loss 0.3910  val_loss 0.3966  val_dice 0.6291  125s
